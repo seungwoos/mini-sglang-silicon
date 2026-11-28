@@ -54,3 +54,7 @@ class EngineConfig:
     @property
     def distributed_addr(self) -> str:
         return "tcp://127.0.0.1:2333"
+
+    @property
+    def is_mlx(self) -> bool:
+        return self.device == "mlx"

@@ -4,6 +4,7 @@ from typing import TYPE_CHECKING, List, NamedTuple, NoReturn, Set, Tuple, TypeAl
 
 import torch
 from minisgl.core import Batch, Req
+from minisgl.engine import Engine
 from minisgl.env import ENV
 from minisgl.message import (
     AbortBackendMsg,
@@ -44,9 +45,16 @@ ForwardData: TypeAlias = "Tuple[ForwardInput, ForwardOutput]"
 
 class Scheduler(SchedulerIOMixin):
     def __init__(self, config: SchedulerConfig):
-        from minisgl.engine import Engine
+        if config.is_mlx:
+            if config.cache_type != "naive":
+                # A prefix hit would skip tokens whose KV is not in the request's MLX cache.
+                raise ValueError("MLX supports only cache_type='naive' (no prefix sharing yet).")
+            # MLX is installed only on Apple Silicon, so import it only when selected.
+            from minisgl.engine.mlx_engine import MLXEngine
 
-        self.engine = Engine(config)
+            self.engine = MLXEngine(config)
+        else:
+            self.engine = Engine(config)
 
         # use another stream to overlap metadata processing with computation
         self.device = self.engine.device
@@ -212,6 +220,8 @@ class Scheduler(SchedulerIOMixin):
     def _free_req_resources(self, req: Req) -> None:
         self.table_manager.free(req.table_idx)
         self.cache_manager.cache_req(req, finished=True)
+        if not isinstance(self.engine, Engine):  # the cache manager does not own MLX's KV
+            self.engine.release_req(req.uid)
 
     def _prepare_batch(self, batch: Batch) -> ForwardInput:
         graph_runner = self.engine.graph_runner
@@ -224,8 +234,9 @@ class Scheduler(SchedulerIOMixin):
         batch.positions = _make_positions(batch, self.device)
         input_mapping = _make_input_tuple(batch, self.device)
         write_mapping = _make_write_tuple(batch, self.device)
-        batch.out_loc = self.engine.page_table[input_mapping]
-        self.engine.attn_backend.prepare_metadata(batch)
+        if isinstance(self.engine, Engine):  # MLX keeps each request's KV in its own cache
+            batch.out_loc = self.engine.page_table[input_mapping]
+            self.engine.attn_backend.prepare_metadata(batch)
         return ForwardInput(
             batch=batch,
             sample_args=self.engine.sampler.prepare(batch),
@@ -285,4 +296,6 @@ def _make_write_tuple(batch: Batch, device: torch.device) -> Indice2D:
     mapping_host = torch.tensor(mapping_list, dtype=torch.int64, pin_memory=is_cuda)
     write_list = [(req.device_len if req.can_decode else -1) for req in batch.reqs]
     write_host = torch.tensor(write_list, dtype=torch.int64, pin_memory=is_cuda)
-    return mapping_host.to(device, non_blocking=is_cuda), write_host.to(device, non_blocking=is_cuda)
+    return mapping_host.to(device, non_blocking=is_cuda), write_host.to(
+        device, non_blocking=is_cuda
+    )
