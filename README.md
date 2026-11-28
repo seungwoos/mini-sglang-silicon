@@ -142,7 +142,8 @@ You can also use `/reset` to clear the chat history.
 
 See [bench.py](./benchmark/offline/bench.py) for more details. Set `MINISGL_DISABLE_OVERLAP_SCHEDULING=1` for ablation study on overlap scheduling.
 
-The following commands compare PyTorch MPS and MLX on Apple Silicon using a local BF16 Qwen3 checkpoint.
+The following commands compare PyTorch MPS and MLX on Apple Silicon using a local BF16
+Qwen3 checkpoint.
 
 ```bash
 uv run benchmark/offline/bench.py --model build/models/Qwen3-0.6B \
@@ -150,42 +151,36 @@ uv run benchmark/offline/bench.py --model build/models/Qwen3-0.6B \
     --max-input-len 64 --max-output-len 32 --temperature 0
 
 uv run benchmark/offline/bench.py --model build/models/Qwen3-0.6B \
-    --device mlx --num-seqs 1 --max-input-len 64 --max-output-len 32 --temperature 0
+    --device mlx --num-pages 256 --num-seqs 1 \
+    --max-input-len 64 --max-output-len 32 --temperature 0
 ```
 
 Both commands use the same seeded input tokens and generation lengths. The benchmark
 reports end-to-end throughput, including prefill and sampling, and time to first token
-(TTFT) for a single request. With MLX, `--num-seqs` also supports batches. A batch
-reports per-request TTFT percentiles, and MLX runs report peak device memory after warmup.
+(TTFT) for a single request. MLX runs also report peak device memory after warmup.
 
-On Apple Silicon, `uv sync` installs MLX-LM by default. For offline MLX generation,
-pass raw prompts or token ID lists.
+`--device mlx` runs the mini-sglang scheduler with an MLX engine. On Apple Silicon,
+`uv sync` installs MLX-LM, which provides the MLX model. The engine keeps each
+request's KV in its own MLX cache and uses the checkpoint dtype. It requires
+`cache_type="naive"`, because prefix sharing is not supported yet.
 
 ```python
 from minisgl.core import SamplingParams
-from minisgl.llm.mlx import MLXLLM
+from minisgl.llm import LLM
 
-llm = MLXLLM("build/models/Qwen3-0.6B")
+llm = LLM("build/models/Qwen3-0.6B", device="mlx", num_page_override=256, cache_type="naive")
 print(llm.generate(["The capital of France is"], SamplingParams(max_tokens=2)))
 # [{'text': ' Paris.', 'token_ids': [12095, 13]}]
+llm.shutdown()
 ```
 
-`MLXLLM` uses MLX-LM directly, preserves the checkpoint dtype, and supports single
-and batched greedy generation. Strings are tokenized without a chat template. A
-single `SamplingParams` applies to every prompt, or you can pass one per prompt to
-set `ignore_eos` and `max_tokens` individually.
-
-Use `llm.set_prefix_cache(prefix)` to prepare a shared prefix for single requests.
-Pass the complete prompt to `generate()`, including the prefix. Use
-`llm.set_prefix_cache(None)` to clear the cache.
-
-The following command compares first-token latency and peak memory with a cold and
-prepared prefix on the same input. It also reports whether the generated token IDs
-match. Different prefill chunk boundaries can change the scores of tied BF16 candidates.
+To compare with MLX-LM's own generation loop, run its CLI. It reports prompt and
+generation throughput separately, so unlike the benchmark, its generation number
+excludes prefill.
 
 ```bash
-uv run benchmark/offline/bench.py --model build/models/Qwen3-0.6B \
-    --device mlx --max-input-len 1030 --max-output-len 32 --prefix-cache-tokens 1024
+uv run mlx_lm.generate --model build/models/Qwen3-0.6B \
+    --prompt "The capital of France is" --max-tokens 128 --ignore-chat-template
 ```
 
 Test Configuration:
