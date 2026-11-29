@@ -11,6 +11,7 @@ import torch
 from minisgl.core import Batch, Req, SamplingParams
 from minisgl.engine.mlx_engine import _sample
 from minisgl.engine.sample import BatchSamplingArgs, _sample_with_torch
+from minisgl.env import ENV
 from minisgl.kvcache.naive_cache import NaiveCacheHandle
 from minisgl.llm import LLM
 from minisgl.message import AbortBackendMsg
@@ -39,6 +40,7 @@ def tiny_qwen3(tmp_path, monkeypatch):
             head_dim=64,
             max_position_embeddings=32,
             tie_word_embeddings=True,
+            initializer_range=0.5,
         )
     ).save_pretrained(tmp_path)
     return str(tmp_path)
@@ -150,6 +152,71 @@ def test_requests_join_and_leave_the_batch(tiny_qwen3, monkeypatch):
         llm.cache_manager.check_integrity()
     finally:
         llm.shutdown()
+
+
+@pytest.mark.parametrize("overlap", [True, False])
+def test_eos_stops_a_request_without_extra_tokens(tiny_qwen3, monkeypatch, overlap):
+    monkeypatch.setattr(ENV.DISABLE_OVERLAP_SCHEDULING, "value", not overlap)
+    llm = make_llm(tiny_qwen3)
+    try:
+        other = [2, 5]
+        full = greedy_without_cache(llm, PROMPT, 6)
+        other_full = greedy_without_cache(llm, other, 6)
+        # Pick an EOS that first appears mid-output and never in the other request, so the
+        # stop point is unique and a later decode step is still in flight when it is seen.
+        stop = next(i for i in range(1, len(full) - 1) if full[i] not in full[:i] + other_full)
+        llm.eos_token_id = full[stop]
+
+        results = llm.generate(
+            [PROMPT, other],
+            [SamplingParams(max_tokens=6), SamplingParams(max_tokens=6, ignore_eos=True)],
+        )
+
+        assert results[0]["token_ids"] == full[:stop]  # neither EOS nor anything after it
+        assert results[1]["token_ids"] == other_full
+        assert llm.engine._request_caches == {}
+        llm.cache_manager.check_integrity()
+    finally:
+        llm.shutdown()
+
+
+def test_overlap_and_normal_loops_send_the_same_messages(tiny_qwen3, monkeypatch):
+    """The overlap loop must report exactly what the normal loop does.
+
+    The scheduler code is shared with CUDA, so comparing both loops on MLX covers EOS and
+    length limits, including when a request finishes while the next step runs.
+    """
+    prompts = [PROMPT, [2, 5], [3, 9], [6]]
+    params = [
+        SamplingParams(max_tokens=6),
+        SamplingParams(max_tokens=6, ignore_eos=True),
+        SamplingParams(max_tokens=2),
+        SamplingParams(max_tokens=1),
+    ]
+    sent = {}
+    eos = None
+    for overlap in (True, False):
+        monkeypatch.setattr(ENV.DISABLE_OVERLAP_SCHEDULING, "value", not overlap)
+        monkeypatch.setattr(tp_info, "_TP_INFO", None)
+        llm = make_llm(tiny_qwen3, max_extend_tokens=4)
+        try:
+            if eos is None:  # a token that first appears mid-output of the first request
+                full = greedy_without_cache(llm, PROMPT, 6)
+                eos = full[next(i for i in range(1, len(full) - 1) if full[i] not in full[:i])]
+            llm.eos_token_id = eos
+            messages, send_result = sent.setdefault(overlap, {}), llm.send_result
+
+            def record(reply, messages=messages, send_result=send_result):
+                for msg in reply:
+                    messages.setdefault(msg.uid, []).append((msg.next_token, msg.finished))
+                send_result(reply)
+
+            llm.send_result = record
+            llm.generate(prompts, params)
+        finally:
+            llm.shutdown()
+
+    assert sent[True] == sent[False]  # per request: the same tokens and finished flags
 
 
 def test_abort_releases_the_request_cache(tiny_qwen3):

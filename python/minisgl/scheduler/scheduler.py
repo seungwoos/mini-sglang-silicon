@@ -53,8 +53,10 @@ class Scheduler(SchedulerIOMixin):
             from minisgl.engine.mlx_engine import MLXEngine
 
             self.engine = MLXEngine(config)
-        else:
+        elif config.device == "cuda":
             self.engine = Engine(config)
+        else:
+            raise ValueError(f"Unsupported device {config.device!r}: use 'cuda' or 'mlx'.")
 
         # use another stream to overlap metadata processing with computation
         self.device = self.engine.device
@@ -110,8 +112,11 @@ class Scheduler(SchedulerIOMixin):
         forward_input = self._schedule_next_batch()
         ongoing_data = None
         if forward_input is not None:
-            with self.engine_stream_ctx:  # run the batch in the engine's stream
-                self.engine_stream.wait_stream(self.stream)
+            if self.device.type == "cuda":
+                with self.engine_stream_ctx:  # run the batch in the engine's stream
+                    self.engine_stream.wait_stream(self.stream)
+                    ongoing_data = (forward_input, self._forward(forward_input))
+            else:
                 ongoing_data = (forward_input, self._forward(forward_input))
 
         self._process_last_data(last_data)
@@ -132,6 +137,10 @@ class Scheduler(SchedulerIOMixin):
     @torch.inference_mode()
     def run_forever(self) -> NoReturn:
         if self.device.type != "cuda":
+            if not isinstance(self.engine, Engine) and not ENV.DISABLE_OVERLAP_SCHEDULING:
+                data = None
+                while True:
+                    data = self.overlap_loop(data)
             while True:
                 self.normal_loop()
 
@@ -167,10 +176,12 @@ class Scheduler(SchedulerIOMixin):
             for i, req in enumerate(batch.reqs):
                 if isinstance(req, ChunkedReq):
                     continue
+                if req in self.finished_reqs:
+                    continue
                 next_token = next_tokens_cpu[i]
                 req.append_host(next_token.unsqueeze(0))
                 next_token = int(next_token.item())
-                finished = not req.can_decode
+                finished = len(req.input_ids) == req.max_device_len
                 if not req.sampling_params.ignore_eos:
                     finished |= next_token == self.eos_token_id
                 reply.append(DetokenizeMsg(uid=req.uid, next_token=next_token, finished=finished))
