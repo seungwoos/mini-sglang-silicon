@@ -26,11 +26,9 @@ class TimedLLM(LLM):
 def main() -> None:
     parser = argparse.ArgumentParser(description="Benchmark offline token generation.")
     parser.add_argument("--model", default="Qwen/Qwen3-0.6B", help="Model ID or local path.")
-    parser.add_argument("--device", choices=["cuda", "mps", "cpu", "mlx"], default="cuda")
+    parser.add_argument("--device", choices=["cuda", "mlx"], default="cuda")
     parser.add_argument("--dtype", choices=["bfloat16", "float16", "float32"])
-    parser.add_argument(
-        "--num-pages", type=int, help="KV cache page count (required on CPU, MPS and MLX)."
-    )
+    parser.add_argument("--num-pages", type=int, help="KV cache page count (required on MLX).")
     parser.add_argument(
         "--num-seqs", type=int, help="Request count (default: 1 for MLX, 256 otherwise)."
     )
@@ -50,7 +48,7 @@ def main() -> None:
     if min(num_seqs, args.max_input_len, args.max_output_len) <= 0:
         parser.error("Sequence count and token lengths must be positive.")
     if not is_cuda and (args.num_pages is None or args.num_pages <= 1):
-        parser.error("CPU, MPS and MLX require --num-pages greater than 1.")
+        parser.error("MLX requires --num-pages greater than 1.")
     if is_mlx and args.dtype is not None:
         parser.error("MLX uses the checkpoint dtype.")
 
@@ -64,7 +62,7 @@ def main() -> None:
     if is_mlx:
         from mlx.core import get_peak_memory, reset_peak_memory
 
-    dtype = "checkpoint" if is_mlx else args.dtype or ("bfloat16" if is_cuda else "float32")
+    dtype = "checkpoint" if is_mlx else args.dtype or "bfloat16"
     llm = TimedLLM(
         args.model,
         device=args.device,

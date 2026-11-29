@@ -21,14 +21,9 @@ def torch_dtype(dtype: torch.dtype):
 
 
 def nvtx_annotate(name: str, layer_id_field: str | None = None):
-    import torch
+    import torch.cuda.nvtx as nvtx
 
     def decorator(fn):
-        if not torch.backends.cuda.is_built():
-            return fn
-
-        import torch.cuda.nvtx as nvtx
-
         @functools.wraps(fn)
         def wrapper(self, *args, **kwargs):
             display_name = name

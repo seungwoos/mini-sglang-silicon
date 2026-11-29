@@ -142,22 +142,17 @@ You can also use `/reset` to clear the chat history.
 
 See [bench.py](./benchmark/offline/bench.py) for more details. Set `MINISGL_DISABLE_OVERLAP_SCHEDULING=1` for ablation study on overlap scheduling.
 
-The following commands compare PyTorch MPS and MLX on Apple Silicon using a local BF16
-Qwen3 checkpoint.
+The following command benchmarks MLX on Apple Silicon using a local BF16 Qwen3 checkpoint.
 
 ```bash
-uv run benchmark/offline/bench.py --model build/models/Qwen3-0.6B \
-    --device mps --dtype bfloat16 --num-pages 256 --num-seqs 1 \
-    --max-input-len 64 --max-output-len 32 --temperature 0
-
 uv run benchmark/offline/bench.py --model build/models/Qwen3-0.6B \
     --device mlx --num-pages 256 --num-seqs 1 \
     --max-input-len 64 --max-output-len 32 --temperature 0
 ```
 
-Both commands use the same seeded input tokens and generation lengths. The benchmark
-reports end-to-end throughput, including prefill and sampling, and time to first token
-(TTFT) for a single request. MLX runs also report peak device memory after warmup.
+The benchmark uses seeded input tokens and generation lengths. It reports end-to-end
+throughput, including prefill and sampling, and time to first token (TTFT) for a single
+request. MLX runs also report peak device memory after warmup.
 
 `--device mlx` runs the mini-sglang scheduler with an MLX engine. On Apple Silicon,
 `uv sync` installs MLX-LM, which provides the MLX model. The engine keeps each
