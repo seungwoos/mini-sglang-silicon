@@ -56,35 +56,50 @@ def greedy_without_cache(llm: LLM, prompt: list[int], max_tokens: int) -> list[i
     return ids[len(prompt) :]
 
 
-def record_steps(llm: LLM, monkeypatch) -> list[tuple[str, str, list[int], int]]:
-    """Record (phase, request type, uids, host syncs) for each engine step.
+# Each engine step should start the computation once (mx.async_eval), never block inside
+# forward_batch (mx.eval, mx.array.item or mx.array.tolist), and be waited on once
+# through its event.
+ONE_LAUNCH_ONE_WAIT = [1, 0, 1]  # [launches, blocking syncs, waits]
 
-    Host syncs count explicit mx.eval calls and implicit ones through mx.array.item.
+
+def record_steps(llm: LLM, monkeypatch) -> list[tuple[str, str, list[int], list[int]]]:
+    """Record (phase, request type, uids, [launches, blocking syncs, waits]) per step.
+
+    Waits are counted on the event that forward_batch returns, so they fill in once the
+    scheduler processes the step.
     """
     steps = []
-    syncs = [0]
-    eval_, item = mx.eval, mx.array.item
+    counts = {"launch": 0, "block": 0}
 
-    def counting_eval(*args):
-        syncs[0] += 1
-        return eval_(*args)
+    def counting(key, fn):
+        def wrapper(*args):
+            counts[key] += 1
+            return fn(*args)
 
-    def counting_item(array):
-        syncs[0] += 1
-        return item(array)
+        return wrapper
 
     forward = llm.engine.forward_batch
 
     def capture(batch, args):
-        before = syncs[0]
+        before = dict(counts)
         output = forward(batch, args)
+        sync = [counts["launch"] - before["launch"], counts["block"] - before["block"], 0]
+        event, synchronize = output.copy_done_event, output.copy_done_event.synchronize
+
+        def counting_synchronize():
+            sync[2] += 1
+            synchronize()
+
+        event.synchronize = counting_synchronize
         kinds = {type(req).__name__ for req in batch.reqs}
         uids = [req.uid for req in batch.reqs]
-        steps.append((batch.phase, "/".join(sorted(kinds)), uids, syncs[0] - before))
+        steps.append((batch.phase, "/".join(sorted(kinds)), uids, sync))
         return output
 
-    monkeypatch.setattr(mx, "eval", counting_eval)
-    monkeypatch.setattr(mx.array, "item", counting_item)
+    monkeypatch.setattr(mx, "async_eval", counting("launch", mx.async_eval))
+    monkeypatch.setattr(mx, "eval", counting("block", mx.eval))
+    monkeypatch.setattr(mx.array, "item", counting("block", mx.array.item))
+    monkeypatch.setattr(mx.array, "tolist", counting("block", mx.array.tolist))
     monkeypatch.setattr(llm.engine, "forward_batch", capture)
     return steps
 
@@ -100,10 +115,10 @@ def test_chunked_prefill_and_decode_reuse_one_cache(tiny_qwen3, monkeypatch):
 
             assert result["token_ids"] == expected
             assert steps == [
-                ("prefill", "ChunkedReq", [0], 1),
-                ("prefill", "Req", [0], 1),
-                ("decode", "Req", [0], 1),
-                ("decode", "Req", [0], 1),
+                ("prefill", "ChunkedReq", [0], ONE_LAUNCH_ONE_WAIT),
+                ("prefill", "Req", [0], ONE_LAUNCH_ONE_WAIT),
+                ("decode", "Req", [0], ONE_LAUNCH_ONE_WAIT),
+                ("decode", "Req", [0], ONE_LAUNCH_ONE_WAIT),
             ]
             assert llm.engine._request_caches == {}
             llm.cache_manager.check_integrity()
@@ -125,11 +140,11 @@ def test_requests_join_and_leave_the_batch(tiny_qwen3, monkeypatch):
         )
 
         assert [result["token_ids"] for result in results] == expected
-        assert [(phase, uids, evals) for phase, _, uids, evals in steps] == [
-            ("prefill", [0, 1], 1),
-            ("decode", [0, 1], 1),
-            ("decode", [1], 1),
-            ("decode", [1], 1),
+        assert [(phase, uids, sync) for phase, _, uids, sync in steps] == [
+            ("prefill", [0, 1], ONE_LAUNCH_ONE_WAIT),
+            ("decode", [0, 1], ONE_LAUNCH_ONE_WAIT),
+            ("decode", [1], ONE_LAUNCH_ONE_WAIT),
+            ("decode", [1], ONE_LAUNCH_ONE_WAIT),
         ]
         assert llm.engine._request_caches == {}
         llm.cache_manager.check_integrity()
@@ -227,7 +242,7 @@ def test_sampling_params_in_a_mixed_batch(tiny_qwen3, monkeypatch):
         assert len({tuple(sampled) for _, sampled in runs}) > 1  # the request is sampled
         assert all(greedy_ids == greedy for greedy_ids, _ in runs)  # greedy ones are unaffected
         assert all(0 <= token < 32 for _, sampled in runs for token in sampled)
-        assert all(syncs == 1 for *_, syncs in steps)
+        assert all(sync == ONE_LAUNCH_ONE_WAIT for *_, sync in steps)
         assert llm.engine._request_caches == {}
     finally:
         llm.shutdown()

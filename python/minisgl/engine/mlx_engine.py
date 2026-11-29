@@ -21,6 +21,16 @@ from .sample import BatchSamplingArgs, Sampler
 logger = init_logger(__name__)
 
 
+class _MLXTokenCopy:
+    def __init__(self, tokens: mx.array, out: torch.Tensor):
+        self.tokens = tokens
+        self.out = out
+
+    def synchronize(self) -> None:
+        values = self.tokens.tolist()
+        self.out.copy_(torch.tensor(values, dtype=torch.int32))
+
+
 class MLXEngine:
     def __init__(self, config: EngineConfig):
         if config.num_page_override is None or config.num_page_override <= 1:
@@ -39,6 +49,7 @@ class MLXEngine:
         # The scheduler loads the tokenizer, so load only the model here.
         self.model, _ = load_model(_resolve_model_dir(config.model_path))
         self._request_caches: Dict[int, List[Any]] = {}  # uid -> per-layer KV caches
+        self._last_tokens: Dict[int, mx.array] = {}  # uid -> last sampled token
 
         # ======================= Page table initialization ========================
         # MLX keeps the real KV in each request's prompt cache. These pages only drive
@@ -64,35 +75,44 @@ class MLXEngine:
         chunk_states: List[Any] = []
         for i, req in enumerate(batch.reqs):
             cache = self._get_cache(req)
-            ids = req.input_ids[req.cached_len : req.device_len].tolist()
-            logits = self.model(mx.array([ids], dtype=mx.int32), cache=cache)
+            if batch.is_decode:
+                tokens = self._last_tokens[req.uid].reshape(1, 1)
+            else:
+                ids = req.input_ids[req.cached_len : req.device_len].tolist()
+                tokens = mx.array([ids], dtype=mx.int32)
+            logits = self.model(tokens, cache=cache)
             if isinstance(req, ChunkedReq):
                 # The scheduler drops this sample, so materialize only the new KV.
                 # MLX then skips the unused LM head.
                 chunk_states.extend(layer.state for layer in cache)
                 sampled.append(mx.array(0, dtype=mx.uint32))
-            elif temperatures is None or temperatures[i] == 0.0:  # greedy
-                sampled.append(mx.argmax(logits[0, -1], axis=-1))
             else:
-                top_k = top_ks[i] if top_ks is not None else None
-                top_p = top_ps[i] if top_ps is not None else 1.0
-                sampled.append(_sample(logits[0, -1], temperatures[i], top_k, top_p))
+                if temperatures is None or temperatures[i] == 0.0:  # greedy
+                    token = mx.argmax(logits[0, -1], axis=-1)
+                else:
+                    top_k = top_ks[i] if top_ks is not None else None
+                    top_p = top_ps[i] if top_ps is not None else 1.0
+                    token = _sample(logits[0, -1], temperatures[i], top_k, top_p)
+                sampled.append(token)
+                self._last_tokens[req.uid] = token
             req.complete_one()
 
         next_tokens = mx.stack(sampled)
-        mx.eval(next_tokens, chunk_states)  # the only host sync in this step
-        next_tokens_cpu = torch.tensor(next_tokens.tolist(), dtype=torch.int32)
+        mx.async_eval(next_tokens, chunk_states)  # start computing; do not wait
+        next_tokens_cpu = torch.empty(len(batch.reqs), dtype=torch.int32)
         return ForwardOutput(
             next_tokens_gpu=next_tokens_cpu,
             next_tokens_cpu=next_tokens_cpu,
-            copy_done_event=None,
+            copy_done_event=_MLXTokenCopy(next_tokens, next_tokens_cpu),
         )
 
     def release_req(self, uid: int) -> None:
         self._request_caches.pop(uid, None)
+        self._last_tokens.pop(uid, None)
 
     def shutdown(self) -> None:
         self._request_caches.clear()
+        self._last_tokens.clear()
 
     def _get_cache(self, req: Req) -> List[Any]:
         cache = self._request_caches.get(req.uid)

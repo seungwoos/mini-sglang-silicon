@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from datetime import timedelta
-from typing import Any, Dict, NamedTuple, Tuple
+from typing import Any, Dict, NamedTuple, Protocol, Tuple
 
 import torch
 from minisgl.attention import create_attention_backend
@@ -20,10 +20,14 @@ from .sample import BatchSamplingArgs, Sampler
 logger = init_logger(__name__)
 
 
+class CopyDoneEvent(Protocol):
+    def synchronize(self) -> None: ...
+
+
 class ForwardOutput(NamedTuple):
     next_tokens_gpu: torch.Tensor
     next_tokens_cpu: torch.Tensor
-    copy_done_event: torch.cuda.Event | None
+    copy_done_event: CopyDoneEvent | None
 
 
 class Engine:
