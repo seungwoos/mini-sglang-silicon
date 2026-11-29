@@ -9,8 +9,8 @@ import minisgl.distributed.info as tp_info
 import mlx.core as mx
 import torch
 from minisgl.core import Batch, Req, SamplingParams
-from minisgl.engine.mlx_engine import _sample
-from minisgl.engine.sample import BatchSamplingArgs, _sample_with_torch
+from minisgl.engine.mlx_sample import MLXSampler
+from minisgl.engine.sample import BatchSamplingArgs
 from minisgl.env import ENV
 from minisgl.kvcache.naive_cache import NaiveCacheHandle
 from minisgl.llm import LLM
@@ -259,6 +259,12 @@ def test_rejects_prefix_sharing(tiny_qwen3):
         LLM(tiny_qwen3, device="mlx", num_page_override=32)
 
 
+@pytest.mark.parametrize("device", ["cpu", "mps"])
+def test_rejects_cpu_and_mps(tiny_qwen3, device):
+    with pytest.raises(ValueError, match="use 'cuda' or 'mlx'"):
+        LLM(tiny_qwen3, device=device, num_page_override=32, cache_type="naive")
+
+
 @pytest.mark.parametrize(
     "temperature, top_k, top_p, support",
     [
@@ -271,24 +277,57 @@ def test_rejects_prefix_sharing(tiny_qwen3):
         (2.0, None, 0.7, {0, 1, 2}),
     ],
 )
-def test_sample_matches_torch_sampler(temperature, top_k, top_p, support):
+def test_sample_applies_top_k_temperature_then_top_p(temperature, top_k, top_p, support):
     probs = [0.5, 0.3, 0.15, 0.05]
     draws = 400
-
-    mx.random.seed(0)
-    logits = mx.log(mx.array(probs))
-    mlx_tokens = {_sample(logits, temperature, top_k, top_p).item() for _ in range(draws)}
-
-    torch.manual_seed(0)
     args = BatchSamplingArgs(
         temperatures=torch.full((draws,), temperature),
         top_k=None if top_k is None else torch.full((draws,), top_k),
         top_p=torch.full((draws,), top_p),
     )
-    rows = torch.tensor(probs).log().expand(draws, -1)
-    torch_tokens = set(_sample_with_torch(rows, args).tolist())
+    logits = mx.log(mx.array([probs] * draws))
 
-    assert mlx_tokens == torch_tokens == support
+    mx.random.seed(0)
+    sampler = MLXSampler(vocab_size=len(probs))
+
+    assert set(sampler.sample(logits, args).tolist()) == support
+
+
+@pytest.mark.parametrize(
+    "params_and_support",
+    [
+        [
+            (SamplingParams(), {0}),  # greedy, with temperature 0 in a mixed batch
+            (SamplingParams(temperature=1.0), {0, 1, 2, 3}),
+            (SamplingParams(temperature=1.0, top_k=3), {0, 1, 2}),
+            (SamplingParams(temperature=1.0, top_k=2), {0, 1}),
+            (SamplingParams(temperature=1.0, top_p=0.45), {0}),
+        ],
+        # Every row has a top-k, so the sorted rows are cut to the largest k.
+        [
+            (SamplingParams(temperature=1.0, top_k=3), {0, 1, 2}),
+            (SamplingParams(temperature=1.0, top_k=2), {0, 1}),
+            (SamplingParams(temperature=1.0, top_k=3, top_p=0.6), {0, 1}),
+            (SamplingParams(temperature=1.0, top_k=1), {0}),
+        ],
+    ],
+    ids=["mixed", "all-top-k"],
+)
+def test_each_row_is_sampled_with_its_own_params(params_and_support):
+    """One batched call must not mix up the requests' temperatures, top-k and top-p."""
+    probs = [0.5, 0.3, 0.15, 0.05]
+    draws = 200
+    reqs = [SimpleNamespace(sampling_params=p) for p, _ in params_and_support] * draws
+    sampler = MLXSampler(vocab_size=len(probs))
+    args = sampler.prepare(Batch(reqs=reqs, phase="decode"))
+    logits = mx.log(mx.array([probs] * len(reqs)))
+
+    mx.random.seed(0)
+    tokens = sampler.sample(logits, args).tolist()
+
+    n = len(params_and_support)
+    for i, (_, support) in enumerate(params_and_support):
+        assert set(tokens[i::n]) == support
 
 
 def test_sampling_params_in_a_mixed_batch(tiny_qwen3, monkeypatch):

@@ -11,12 +11,13 @@ from minisgl.core import Batch, Req
 from minisgl.distributed import set_tp_info
 from minisgl.scheduler.prefill import ChunkedReq
 from minisgl.utils import init_logger
-from mlx_lm.models.cache import make_prompt_cache
+from mlx_lm.models.cache import BatchKVCache, make_prompt_cache
 from mlx_lm.utils import load_model
 
 from .config import EngineConfig
 from .engine import ForwardOutput, _align_up_32
-from .sample import BatchSamplingArgs, Sampler
+from .mlx_sample import MLXSampler
+from .sample import BatchSamplingArgs
 
 logger = init_logger(__name__)
 
@@ -48,8 +49,18 @@ class MLXEngine:
         # ======================= Model initialization ========================
         # The scheduler loads the tokenizer, so load only the model here.
         self.model, _ = load_model(_resolve_model_dir(config.model_path))
+        # Like the Torch LM head, compute logits only where they are needed: the last
+        # position of each request. mlx-lm text models keep the transformer in `.model`
+        # and either an `lm_head` or a tied input embedding.
+        self._transformer: Any = self.model.model
+        lm_head = getattr(self.model, "lm_head", None)
+        self._lm_head: Any = (
+            lm_head if lm_head is not None else self._transformer.embed_tokens.as_linear
+        )
         self._request_caches: Dict[int, List[Any]] = {}  # uid -> per-layer KV caches
         self._last_tokens: Dict[int, mx.array] = {}  # uid -> last sampled token
+        self._decode_cache: List[BatchKVCache] | None = None
+        self._decode_uids: List[int] = []
 
         # ======================= Page table initialization ========================
         # MLX keeps the real KV in each request's prompt cache. These pages only drive
@@ -64,41 +75,36 @@ class MLXEngine:
 
         # The scheduler prepares sampling args with this, as with the Torch engine. Sampling
         # itself happens in MLX.
-        self.sampler = Sampler(self.device, config.model_config.vocab_size)
+        self.sampler = MLXSampler(config.model_config.vocab_size)
 
     def forward_batch(self, batch: Batch, args: BatchSamplingArgs) -> ForwardOutput:
-        # args holds host tensors, so reading them does not sync with the device.
-        temperatures = args.temperatures.tolist() if args.temperatures is not None else None
-        top_ks = args.top_k.tolist() if args.top_k is not None else None
-        top_ps = args.top_p.tolist() if args.top_p is not None else None
-        sampled: List[mx.array] = []
-        chunk_states: List[Any] = []
-        for i, req in enumerate(batch.reqs):
-            cache = self._get_cache(req)
-            if batch.is_decode:
-                tokens = self._last_tokens[req.uid].reshape(1, 1)
-            else:
+        if batch.is_decode:
+            # One forward for every running request: each row continues its own KV.
+            uids = [req.uid for req in batch.reqs]
+            self._update_decode_rows(uids)
+            tokens = mx.stack([self._last_tokens[uid] for uid in self._decode_uids])
+            hidden = self._transformer(tokens.reshape(-1, 1), cache=self._decode_cache)[:, -1]
+            row_of = {uid: row for row, uid in enumerate(self._decode_uids)}
+            hidden = hidden[mx.array([row_of[uid] for uid in uids])]  # cache rows -> batch order
+        else:
+            # Prompts differ in length, so run each request on its own and keep only its
+            # last position, which is all the LM head needs.
+            last = []
+            for req in batch.reqs:
+                cache = self._get_cache(req)
                 ids = req.input_ids[req.cached_len : req.device_len].tolist()
-                tokens = mx.array([ids], dtype=mx.int32)
-            logits = self.model(tokens, cache=cache)
-            if isinstance(req, ChunkedReq):
-                # The scheduler drops this sample, so materialize only the new KV.
-                # MLX then skips the unused LM head.
-                chunk_states.extend(layer.state for layer in cache)
-                sampled.append(mx.array(0, dtype=mx.uint32))
-            else:
-                if temperatures is None or temperatures[i] == 0.0:  # greedy
-                    token = mx.argmax(logits[0, -1], axis=-1)
-                else:
-                    top_k = top_ks[i] if top_ks is not None else None
-                    top_p = top_ps[i] if top_ps is not None else 1.0
-                    token = _sample(logits[0, -1], temperatures[i], top_k, top_p)
-                sampled.append(token)
-                self._last_tokens[req.uid] = token
+                last.append(self._transformer(mx.array([ids], dtype=mx.int32), cache=cache)[0, -1])
+            hidden = mx.stack(last)
+
+        # As in the Torch engine: logits [B, V] for every request, sampled at once. The
+        # scheduler drops the samples of intermediate prefill chunks.
+        next_tokens = self.sampler.sample(self._lm_head(hidden), args)
+        for i, req in enumerate(batch.reqs):
+            if not isinstance(req, ChunkedReq):
+                self._last_tokens[req.uid] = next_tokens[i]
             req.complete_one()
 
-        next_tokens = mx.stack(sampled)
-        mx.async_eval(next_tokens, chunk_states)  # start computing; do not wait
+        mx.async_eval(next_tokens)  # start computing; do not wait
         next_tokens_cpu = torch.empty(len(batch.reqs), dtype=torch.int32)
         return ForwardOutput(
             next_tokens_gpu=next_tokens_cpu,
@@ -109,10 +115,36 @@ class MLXEngine:
     def release_req(self, uid: int) -> None:
         self._request_caches.pop(uid, None)
         self._last_tokens.pop(uid, None)
+        if uid in self._decode_uids:
+            self._update_decode_rows([u for u in self._decode_uids if u != uid])
 
     def shutdown(self) -> None:
         self._request_caches.clear()
         self._last_tokens.clear()
+        self._decode_cache, self._decode_uids = None, []
+
+    def _update_decode_rows(self, uids: List[int]) -> None:
+        """Make the decode cache rows hold exactly these requests."""
+        keep = [row for row, uid in enumerate(self._decode_uids) if uid in uids]
+        if self._decode_cache is not None and len(keep) < len(self._decode_uids):
+            if keep:
+                for layer in self._decode_cache:
+                    layer.filter(mx.array(keep))
+            else:
+                self._decode_cache = None
+        new = [uid for uid in uids if uid not in self._decode_uids]
+        if new:
+            # A request joins with the KV its prefill left in its own cache.
+            per_request = [self._request_caches[uid] for uid in new]
+            joined = [BatchKVCache.merge(list(layers)) for layers in zip(*per_request)]
+            if self._decode_cache is None:
+                self._decode_cache = joined
+            else:
+                for layer, other in zip(self._decode_cache, joined):
+                    layer.extend(other)
+            for uid in new:
+                del self._request_caches[uid]  # its KV now lives in the decode cache
+        self._decode_uids = [self._decode_uids[row] for row in keep] + new
 
     def _get_cache(self, req: Req) -> List[Any]:
         cache = self._request_caches.get(req.uid)
@@ -129,22 +161,6 @@ class MLXEngine:
                 f"but its MLX cache holds {cache[0].offset}."
             )
         return cache
-
-
-def _sample(logits: mx.array, temperature: float, top_k: int | None, top_p: float) -> mx.array:
-    """Sample one token in the Torch sampler's order: top-k, temperature, then top-p."""
-    logits = logits.astype(mx.float32)
-    if (top_k is None or top_k >= logits.size) and top_p >= 1.0:
-        return mx.random.categorical(logits / temperature)
-
-    order = mx.argsort(-logits)
-    if top_k is not None and top_k < logits.size:
-        order = order[:top_k]
-    probs = mx.softmax(logits[order] / temperature)
-    if top_p < 1.0:
-        # Keep the first token that reaches the cutoff as well.
-        probs = mx.where(mx.cumsum(probs) - probs >= top_p, 0.0, probs)
-    return order[mx.random.categorical(mx.log(probs))]
 
 
 def _resolve_model_dir(model_path: str) -> Path:
