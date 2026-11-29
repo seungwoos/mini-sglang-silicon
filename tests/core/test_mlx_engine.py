@@ -1,5 +1,6 @@
 import os
 from types import SimpleNamespace
+from typing import cast
 
 import pytest
 
@@ -9,6 +10,7 @@ import minisgl.distributed.info as tp_info
 import mlx.core as mx
 import torch
 from minisgl.core import Batch, Req, SamplingParams
+from minisgl.engine.mlx_engine import MLXEngine
 from minisgl.engine.mlx_sample import MLXSampler
 from minisgl.engine.sample import BatchSamplingArgs
 from minisgl.env import ENV
@@ -50,11 +52,17 @@ def make_llm(model_path: str, **kwargs) -> LLM:
     return LLM(model_path, device="mlx", num_page_override=32, cache_type="naive", **kwargs)
 
 
+def mlx_engine(llm: LLM) -> MLXEngine:
+    """llm.engine, narrowed from Engine | MLXEngine for the type checker."""
+    assert isinstance(llm.engine, MLXEngine)
+    return llm.engine
+
+
 def greedy_without_cache(llm: LLM, prompt: list[int], max_tokens: int) -> list[int]:
     ids = list(prompt)
     for _ in range(max_tokens):
-        logits = llm.engine.model(mx.array([ids]))
-        ids.append(mx.argmax(logits[0, -1]).item())
+        logits = mlx_engine(llm).model(mx.array([ids]))
+        ids.append(int(mx.argmax(logits[0, -1])))
     return ids[len(prompt) :]
 
 
@@ -92,7 +100,7 @@ def record_steps(llm: LLM, monkeypatch) -> list[tuple[str, str, list[int], list[
             sync[2] += 1
             synchronize()
 
-        event.synchronize = counting_synchronize
+        monkeypatch.setattr(event, "synchronize", counting_synchronize)
         kinds = {type(req).__name__ for req in batch.reqs}
         uids = [req.uid for req in batch.reqs]
         steps.append((batch.phase, "/".join(sorted(kinds)), uids, sync))
@@ -122,7 +130,7 @@ def test_chunked_prefill_and_decode_reuse_one_cache(tiny_qwen3, monkeypatch):
                 ("decode", "Req", [0], ONE_LAUNCH_ONE_WAIT),
                 ("decode", "Req", [0], ONE_LAUNCH_ONE_WAIT),
             ]
-            assert llm.engine._request_caches == {}
+            assert mlx_engine(llm)._request_caches == {}
             llm.cache_manager.check_integrity()
     finally:
         llm.shutdown()
@@ -148,7 +156,7 @@ def test_requests_join_and_leave_the_batch(tiny_qwen3, monkeypatch):
             ("decode", [1], ONE_LAUNCH_ONE_WAIT),
             ("decode", [1], ONE_LAUNCH_ONE_WAIT),
         ]
-        assert llm.engine._request_caches == {}
+        assert mlx_engine(llm)._request_caches == {}
         llm.cache_manager.check_integrity()
     finally:
         llm.shutdown()
@@ -174,7 +182,7 @@ def test_eos_stops_a_request_without_extra_tokens(tiny_qwen3, monkeypatch, overl
 
         assert results[0]["token_ids"] == full[:stop]  # neither EOS nor anything after it
         assert results[1]["token_ids"] == other_full
-        assert llm.engine._request_caches == {}
+        assert mlx_engine(llm)._request_caches == {}
         llm.cache_manager.check_integrity()
     finally:
         llm.shutdown()
@@ -224,11 +232,11 @@ def test_abort_releases_the_request_cache(tiny_qwen3):
     try:
         llm.pending_requests = [(PROMPT, SamplingParams(max_tokens=2))]
         llm.normal_loop()  # first prefill chunk only
-        assert list(llm.engine._request_caches) == [0]
+        assert list(mlx_engine(llm)._request_caches) == [0]
 
         llm._process_one_msg(AbortBackendMsg(uid=0))
 
-        assert llm.engine._request_caches == {}
+        assert mlx_engine(llm)._request_caches == {}
         assert llm.table_manager.available_size == llm.table_manager._max_running_reqs
         llm.cache_manager.check_integrity()
     finally:
@@ -290,7 +298,9 @@ def test_sample_applies_top_k_temperature_then_top_p(temperature, top_k, top_p, 
     mx.random.seed(0)
     sampler = MLXSampler(vocab_size=len(probs))
 
-    assert set(sampler.sample(logits, args).tolist()) == support
+    tokens = cast(list[int], sampler.sample(logits, args).tolist())  # [B] -> a list
+
+    assert set(tokens) == support
 
 
 @pytest.mark.parametrize(
@@ -317,13 +327,14 @@ def test_each_row_is_sampled_with_its_own_params(params_and_support):
     """One batched call must not mix up the requests' temperatures, top-k and top-p."""
     probs = [0.5, 0.3, 0.15, 0.05]
     draws = 200
+    # prepare() reads only sampling_params, so a namespace stands in for each Req.
     reqs = [SimpleNamespace(sampling_params=p) for p, _ in params_and_support] * draws
     sampler = MLXSampler(vocab_size=len(probs))
-    args = sampler.prepare(Batch(reqs=reqs, phase="decode"))
+    args = sampler.prepare(Batch(reqs=cast(list[Req], reqs), phase="decode"))
     logits = mx.log(mx.array([probs] * len(reqs)))
 
     mx.random.seed(0)
-    tokens = sampler.sample(logits, args).tolist()
+    tokens = cast(list[int], sampler.sample(logits, args).tolist())  # [B] -> a list
 
     n = len(params_and_support)
     for i, (_, support) in enumerate(params_and_support):
@@ -342,14 +353,15 @@ def test_sampling_params_in_a_mixed_batch(tiny_qwen3, monkeypatch):
         runs = []
         for seed in [0, 0, 1, 2, 3]:
             mx.random.seed(seed)
-            runs.append([result["token_ids"] for result in llm.generate([PROMPT] * 2, params)])
+            results = llm.generate([PROMPT] * 2, params)
+            runs.append([cast(list[int], result["token_ids"]) for result in results])
 
         assert runs[0] == runs[1]  # the MLX seed controls sampling
         assert len({tuple(sampled) for _, sampled in runs}) > 1  # the request is sampled
         assert all(greedy_ids == greedy for greedy_ids, _ in runs)  # greedy ones are unaffected
         assert all(0 <= token < 32 for _, sampled in runs for token in sampled)
         assert all(sync == ONE_LAUNCH_ONE_WAIT for *_, sync in steps)
-        assert llm.engine._request_caches == {}
+        assert mlx_engine(llm)._request_caches == {}
     finally:
         llm.shutdown()
 
@@ -380,7 +392,7 @@ def test_qwen3_checkpoint_matches_mlx_lm(monkeypatch):
         # Prefill whole prompts, as MLX-LM does, so BF16 chunk boundaries cannot differ.
         llm.prefill_budget = budget
         batched = [result["token_ids"] for result in llm.generate(prompts, params)]
-        assert llm.engine._request_caches == {}
+        assert mlx_engine(llm)._request_caches == {}
 
         # MLX-LM's own greedy generation loop, one prompt at a time, is the reference.
         expected = [
@@ -388,7 +400,7 @@ def test_qwen3_checkpoint_matches_mlx_lm(monkeypatch):
                 token
                 for token, _ in generate_step(
                     mx.array(llm.tokenizer.encode(prompt)),
-                    llm.engine.model,
+                    mlx_engine(llm).model,
                     max_tokens=p.max_tokens,
                 )
             ]

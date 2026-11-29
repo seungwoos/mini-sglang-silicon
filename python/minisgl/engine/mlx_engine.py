@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
-from typing import Any, Dict, List
+from typing import Any, Dict, List, cast
 
 import mlx.core as mx
 import torch
@@ -106,10 +106,11 @@ class MLXEngine:
 
         mx.async_eval(next_tokens)  # start computing; do not wait
         next_tokens_cpu = torch.empty(len(batch.reqs), dtype=torch.int32)
+        copy_done_event = cast(torch.cuda.Event, _MLXTokenCopy(next_tokens, next_tokens_cpu))
         return ForwardOutput(
             next_tokens_gpu=next_tokens_cpu,
             next_tokens_cpu=next_tokens_cpu,
-            copy_done_event=_MLXTokenCopy(next_tokens, next_tokens_cpu),
+            copy_done_event=copy_done_event,
         )
 
     def release_req(self, uid: int) -> None:
